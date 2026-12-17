@@ -81,6 +81,116 @@ Bundled networks:
 | 06 · Four branches | A radial layout |
 | 07 · London / TfL NUMBAT 2025 | Real station entries ([sources](datasets/london/sources/ATTRIBUTION.md)) |
 
+## Models
+
+All calculations live in [models/](models/), one model per file. A simulated day flows through them in this order:
+
+**demand → destinations → routes → passenger groups → boarding → train movement and dwell → event simulation → metrics → optimization**
+
+Units: seconds, meters, m/s and m/s².
+
+### Train movement — `movement.py`
+
+A train accelerates at $a$, cruises at $v$ and brakes at $b$. If the segment is long enough to reach full speed ($L \ge v^2/2a + v^2/2b$):
+
+$$
+t = \frac{L}{v} + \frac{v}{2a} + \frac{v}{2b}
+$$
+
+Otherwise the train never reaches $v$ and peaks at $v_p = \sqrt{2L/(1/a + 1/b)}$, so $t = v_p/a + v_p/b$. An explicit `run_time_s` in the network overrides the formula.
+
+### Dwell time — `station_dwell.py`, `delays.py`
+
+$$
+d = d_0 + I_{doors}(t_{open} + t_{close}) + \frac{n_{off} + n_{on}}{q} + \delta
+$$
+
+$q$ is the boarding rate of all doors (passengers/s). $I_{doors}$ is 1 at stations with platform screen doors. $\delta$ is a random delay: it happens with probability $p = \min(1, p_0 (n_{on} + n_{off}) / C)$ and its length is log-normal with a given mean and standard deviation.
+
+### Fleet size — `fleet.py`
+
+Cycle time of a line is $T = 2(\sum t_{run} + \sum d_0 + t_{turn})$, and the ideal number of trains for headway $h$ is $N = \lceil T/h \rceil$. A loop has no turnaround and runs in both directions: $T = \sum t_{run} + \sum d_0$, $N = 2\lceil T/h \rceil$. A shared fleet is split between lines by largest remainder, with at least one train per line.
+
+### Demand — `demand.py`, `demand_profile.py`
+
+Station entries are given per time interval. For a simulation step of $s$ seconds the expected number of new passengers is $\lambda = E \cdot s / \Delta$, and the actual number is drawn from $\text{Poisson}(\lambda)$ (or equals $\lambda$ with noise turned off). Synthetic networks use a two-peak daily profile with peaks at 08:30 and 18:00.
+
+### Destinations — `gravity.py`
+
+Without an origin–destination matrix, passengers entering station $i$ pick destination $j$ with a gravity model:
+
+$$
+P(j \mid i) = \frac{w_j \, d_{ij}^{-\beta}}{\sum_k w_k \, d_{ik}^{-\beta}}
+$$
+
+$w_j$ is the daily entry count of station $j$ (its attractiveness), $d_{ij}$ is the shortest travel time and $\beta$ controls how much distance matters. An explicit OD matrix in the network replaces this model.
+
+### Route choice — `routing.py`, `route_choice.py`, `passenger_classes.py`
+
+Candidate routes are simple paths whose cost is within $(1 + \rho)$ of the cheapest. Each route gets a generalized cost
+
+$$
+T_{r,k} = t_{ride} + t_{walk} + \sum w_{leg} + n_{transfer}\,\gamma_k, \qquad w_{leg} = \frac{1}{2\sum_\ell 1/h_\ell}
+$$
+
+where $w_{leg}$ is the expected wait for the first suitable train and $\gamma_k$ is the transfer penalty. The choice is a multinomial logit:
+
+$$
+P(r \mid k) = \frac{e^{-\theta_k T_{r,k}}}{\sum_m e^{-\theta_k T_{m,k}}}
+$$
+
+Passengers are split into $K$ classes with different time sensitivity $\theta_k$ and transfer penalty $\gamma_k$, drawn log-normally around the base values so the mean is preserved. The final route probability is the average over classes.
+
+### Passenger groups and boarding — `passenger_groups.py`, `boarding.py`
+
+Passengers are not simulated one by one. A group $G_{ijr} = N_i \, P(j \mid i) \, P(r \mid i, j)$ holds a fractional number of people with the same origin, destination and route. Trains board matching groups in arrival order (FIFO) until full:
+
+$$
+b_i = \min\Big(g_i,\ \max\big(0,\ C_{free} - \sum_{j<i} g_j\big)\Big)
+$$
+
+The part that does not fit stays on the platform and counts as a denied boarding.
+
+### Discrete-event simulation — `discrete_events.py`
+
+There is no fixed time step: the simulator always pops the nearest event from a priority queue (passenger arrival, dispatch, arrival, dwell end, departure, transfer, period change). Each directional segment and each platform holds one train at a time, so a delayed train holds back the ones behind it. Each next dispatch is planned from the actual previous one, $t_{k+1} = t_k + h_{p(t_k)}$, where $h_p$ is the headway of the current period. The simulator checks that no passengers are lost:
+
+$$
+P_{appeared} = P_{waiting} + P_{riding} + P_{walking} + P_{completed}
+$$
+
+### Metrics — `metrics.py`
+
+| Metric | Definition |
+|---|---|
+| $W$ | Average waiting time per passenger, including transfers and those still waiting at the end |
+| $D$ | Denied boardings per passenger (can exceed 1) |
+| $LF$, $E$ | Load factor $\sum load / (C \cdot passages)$ and empty share $E = 1 - LF$ |
+| $Q_n$ | Peak station queue divided by train capacity |
+| $U$ | Trains actually used divided by the fleet |
+
+### Optimization — `objectives.py`, `pareto.py`, `nsga2.py`, `replications.py`
+
+The optimizer searches headways $h_{\ell p}$ for every line and period (within $[h_{min}, h_{max}]$ on a fixed step) and the number of trains $n_\ell$ per line with $\sum n_\ell \le F$. It minimizes two weighted objectives:
+
+$$
+f_A = w_W W + w_D D + w_Q Q_n \quad \text{(passengers)}, \qquad f_B = w_E E + w_U U \quad \text{(resources)}
+$$
+
+The search is NSGA-II: Pareto ranking, crowding distance, crossover by line, mutation of headways and moving trains between lines, elitist selection. Each candidate is simulated with several seeds, and all candidates use the same seeds so they are compared on the same random demand. From the final front the app suggests the plan with the least waiting, the one with the fewest empty trains, and a balanced one (closest to the origin after normalizing both objectives).
+
+### Train count check — `train_count.py`
+
+Starting from the formula estimate, the app tries fleet sizes from $N - 2$ to $N + 6$ (or headways on the grid) and runs a full simulation for each. The first value where dispatches are on time ($\le 0.1h$ late) and denied boardings stay under the target is the answer.
+
+### Reproducibility — `random_streams.py`
+
+One seed is split with `SeedSequence(seed).spawn(4)` into independent streams for demand, delays, passenger classes and the search, so changing one part of the model does not shift the random numbers of another.
+
+### Limitations
+
+One train type; trains do not switch lines during the day. Platform capacity, escalators, single-track sections and major incidents are not modeled. Routes are chosen on entry and are not changed because of congestion. Default parameters are reasonable assumptions, not a calibration for a specific metro.
+
 ## Project layout
 
 ```text
